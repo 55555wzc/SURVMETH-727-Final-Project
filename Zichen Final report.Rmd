@@ -1,0 +1,1165 @@
+---
+title: "Understanding Fan Reactions to the 2026 League of Legends World Championship Final"
+author: "Zichen Wu"
+date: "2026-12-14"
+output:
+  pdf_document:
+    latex_engine: xelatex
+fontsize: 11pt
+geometry: margin=1in
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE,
+  message = FALSE,
+  warning = FALSE,
+  results = "hide",
+  fig.show = "hide",
+  fig.align = "center",
+  fig.width = 7,
+  fig.height = 5
+)
+```
+
+```{r, include=FALSE}
+library(tidyverse)
+library(httr2)
+library(jsonlite)
+library(tidytext)
+library(topicmodels)
+library(cld3)
+library(broom)
+library(showtext)
+library(sysfonts)
+
+font_add_google("Noto Sans SC", "Chinese")
+showtext_auto()
+theme_set(theme_minimal(base_family = "Chinese"))
+```
+
+# 1. Introduction
+
+With the development of online streaming platforms, esports has become a popular form of entertainment and an important space for social interaction. Unlike traditional sports spectatorship, online esports viewers can easily express their opinions and interact with other fans through comment sections and online communities. Previous research has identified several motivations for watching esports, including entertainment and the acquisition of gaming knowledge (Hamari & Sjöblom, 2017). Barney and Pennington (2023) further found that stronger fan identity is associated with more frequent viewing and greater engagement within online esports communities.
+
+The League of Legends (LoL) World Championship provides an interesting setting for studying online fan behavior because it brings together teams, players, and fans from different competitive regions. Previous research has also highlighted the importance of viewing motivations and team identification in understanding esports spectatorship in China (Shi & Ren, 2023). Examining online comments can therefore help us better understand how viewers express their opinions about competitive performance, regional rivalry, and individual players.
+
+Using YouTube comments from the 2026 League of Legends World Championship Final, this study explores the following research question: What do viewers discuss, and how does expressed sentiment vary across comment types and discussion themes? Specifically, this study aims to identify major discussion topics, compare sentiment between top-level comments and replies, and examine how sentiment varies across topics.
+
+```{r, eval=FALSE, include=FALSE}
+# API key
+api_key <- Sys.getenv("YOUTUBE_API_KEY")
+video_id <- "fFlOTEiQ9x0"
+
+nchar(api_key)
+video_id
+nzchar(api_key)
+```
+
+```{r, eval=FALSE, include=FALSE}
+# request data
+response <- request(
+  "https://www.googleapis.com/youtube/v3/commentThreads"
+) |>
+  req_url_query(
+    part = "snippet",
+    videoId = video_id,
+    maxResults = 100,
+    textFormat = "plainText",
+    order = "time",
+    key = api_key
+  ) |>
+  req_perform()
+
+# Convert JSON response
+data <- resp_body_json(response)
+
+length(data$items)
+
+str(data$items[[1]], max.level = 4)
+```
+
+```{r, eval=FALSE, include=FALSE}
+# creating comments into dataframes
+comments <- map_dfr(data$items, function(x) {
+
+  top <- x$snippet$topLevelComment
+  s <- top$snippet
+
+  tibble(
+    comment_id = top$id,
+    comment = s$textDisplay,
+    likes = s$likeCount,
+    published_at = s$publishedAt,
+    reply_count = x$snippet$totalReplyCount
+  )
+})
+
+dim(comments)
+glimpse(comments)
+```
+
+```{r, eval=FALSE, include=FALSE}
+# retrieve all comments
+all_comments <- tibble()
+page_token <- NULL
+
+repeat {
+
+  req <- request(
+    "https://www.googleapis.com/youtube/v3/commentThreads"
+  ) |>
+    req_url_query(
+      part = "snippet",
+      videoId = video_id,
+      maxResults = 100,
+      textFormat = "plainText",
+      order = "time",
+      key = api_key
+    )
+
+  if (!is.null(page_token)) {
+    req <- req |>
+      req_url_query(pageToken = page_token)
+  }
+
+  response <- req_perform(req)
+  data <- resp_body_json(response)
+
+  comments <- map_dfr(data$items, function(x) {
+
+    top <- x$snippet$topLevelComment
+    s <- top$snippet
+
+    tibble(
+      comment_id = top$id,
+      comment = s$textDisplay,
+      likes = s$likeCount,
+      published_at = s$publishedAt,
+      reply_count = x$snippet$totalReplyCount
+    )
+  })
+
+  all_comments <- bind_rows(all_comments, comments)
+
+  print(nrow(all_comments))
+
+  page_token <- data$nextPageToken
+
+  if (is.null(page_token)) {
+    break
+  }
+
+  Sys.sleep(0.2)
+}
+```
+
+```{r, eval=FALSE, include=FALSE}
+# Data collection summary
+all_comments |>
+  summarise(
+    top_level_comments = n(),
+    unique_comments = n_distinct(comment_id),
+    duplicates = n() - n_distinct(comment_id),
+    total_replies = sum(reply_count),
+    total_potential = n() + sum(reply_count))
+```
+
+```{r, eval=FALSE, include=FALSE}
+# comments with reply
+comments_with_replies <- all_comments |>
+  filter(reply_count > 0)
+
+nrow(comments_with_replies)
+
+sum(comments_with_replies$reply_count)
+comments_with_replies |>
+  arrange(desc(reply_count)) |>
+  select(comment, likes, reply_count) |>
+  head(10)
+```
+
+```{r, eval=FALSE, include=FALSE}
+# retrieving replys
+get_replies <- function(parent_id) {
+
+  replies <- tibble()
+  page_token <- NULL
+
+  repeat {
+
+    req <- request(
+      "https://www.googleapis.com/youtube/v3/comments"
+    ) |>
+      req_url_query(
+        part = "snippet",
+        parentId = parent_id,
+        maxResults = 100,
+        textFormat = "plainText",
+        key = api_key
+      )
+
+    if (!is.null(page_token)) {
+      req <- req |>
+        req_url_query(pageToken = page_token)
+    }
+
+    response <- req_perform(req)
+    data <- resp_body_json(response)
+
+    page_replies <- map_dfr(data$items, function(x) {
+
+      s <- x$snippet
+
+      tibble(
+        comment_id = x$id,
+        comment = s$textDisplay,
+        likes = s$likeCount,
+        published_at = s$publishedAt,
+        reply_count = 0L,
+        parent_id = s$parentId,
+        comment_type = "reply"
+      )
+    })
+
+    replies <- bind_rows(replies, page_replies)
+
+    page_token <- data$nextPageToken
+
+    if (is.null(page_token)) {
+      break
+    }
+
+    Sys.sleep(0.2)
+  }
+
+  return(replies)
+}
+```
+
+```{r, eval=FALSE, include=FALSE}
+all_replies <- map_dfr(
+  comments_with_replies$comment_id,
+  function(id) {
+
+    result <- get_replies(id)
+
+    Sys.sleep(0.2)
+
+    return(result)
+  }
+)
+```
+
+```{r, eval=FALSE, include=FALSE}
+# replys check
+dim(all_replies)
+
+n_distinct(all_replies$comment_id)
+
+all_replies
+```
+
+```{r, eval=FALSE, include=FALSE}
+# Combine top-level comments and replies and dataset
+top_comments <- all_comments |>
+  mutate(
+    parent_id = NA_character_,
+    comment_type = "top_level"
+  )
+
+comments_full <- bind_rows(
+  top_comments,
+  all_replies
+) |>
+  distinct(comment_id, .keep_all = TRUE)
+
+glimpse(comments_full)
+dim(comments_full)
+```
+
+# 2. Data and Methods
+
+## 2.1 Data Source and Collection
+
+Data for this study were collected using the YouTube Data API from the official broadcast of the 2026 League of Legends World Championship Final. Both top-level comments and their corresponding replies were retrieved, allowing for a comparison between direct reactions to the event and interactions among viewers. Data collection ended on December 2, 2026, with the collected comments posted between November 15 and December 1, 2026. The original dataset contained 451 observations, including information on comment text, comment ID, publication time, number of likes, reply count, parent comment ID, and comment type. After excluding one observation with missing text, the final analytical sample consisted of 450 comments, including 270 top-level comments and 180 replies.
+
+Data source: [2026 League of Legends World Championship Final](https://www.youtube.com/watch?v=fFlOTEiQ9x0).
+
+```{r}
+comments_full <- read_csv(
+  "lol_final_comments_full_raw.csv",
+  show_col_types = FALSE)
+
+# Preliminary exploratory analysis
+comments_full |>
+  group_by(comment_type) |>
+  summarise(
+    n = n(),
+    mean_likes = mean(likes, na.rm = TRUE),
+    median_likes = median(likes, na.rm = TRUE),
+    mean_words = mean(
+      str_count(comment, "\\S+"),
+      na.rm = TRUE
+    )
+  )
+```
+
+```{r}
+# checking missing observations (1 droped)
+comments_full |>
+  summarise(
+    total_comments = n(),
+    unique_comments = n_distinct(comment_id),
+    duplicates = sum(duplicated(comment_id)),
+    missing_text = sum(is.na(comment)),
+    empty_text = sum(str_trim(comment) == "", na.rm = TRUE)
+  )
+```
+
+```{r}
+# Remove missing observations and create new variables
+library(lubridate)
+
+comments_clean <- comments_full |>
+  distinct(comment_id, .keep_all = TRUE) |>
+  filter(!is.na(comment)) |>
+  filter(str_trim(comment) != "") |>
+  mutate(
+    published_at = ymd_hms(published_at),
+    date = as.Date(published_at),
+    word_count = str_count(comment, "\\S+"),
+    char_count = str_length(comment),
+    thread_id = if_else(
+      comment_type == "top_level",
+      comment_id,
+      parent_id
+    )
+  )
+
+dim(comments_clean)
+```
+
+## 2.2 Data Preprocessing
+
+Data management and text preprocessing were conducted in R, primarily using the dplyr, stringr, and tidytext packages. The dataset was checked for duplicate observations and missing text. Comments were converted to lowercase, and URLs, video timestamps, and unnecessary whitespace were removed. The text was then tokenized into individual words, followed by the removal of stop words and purely numerical tokens. A customized stop-word dictionary was created to preserve player and coach names, team names, and gaming-specific terminology. Automated language detection was initially attempted but was not used for filtering due to difficulties in identifying the language of short comments and gaming-specific expressions.
+
+```{r}
+# Text preprocessing
+comments_analysis <- comments_clean
+comments_analysis <- comments_analysis |>
+  mutate(
+    clean_text = str_to_lower(comment),
+    clean_text = str_remove_all(
+      clean_text, "https?://\\S+"
+    ),
+    clean_text = str_remove_all(
+      clean_text, "\\b\\d{1,2}:\\d{2}(:\\d{2})?\\b"
+    ),
+    clean_text = str_squish(clean_text)
+  )
+```
+
+## 2.3 Analytical Methods
+
+Three analytical approaches were employed to address the research aims. First, word frequency, bigram frequency, and term frequency–inverse document frequency (TF-IDF) analyses were conducted to explore frequently discussed subjects and identify distinctive vocabulary between top-level comments and replies (Silge & Robinson, 2017).
+
+Second, sentiment analysis was conducted using the Bing sentiment dictionary (Hu & Liu, 2004). Player and coach names were excluded from the dictionary to reduce potential misclassification. A sentiment score was calculated for each comment by subtracting the number of negative words from the number of positive words. Comments were categorized as positive, negative, balanced, or unclassified, with the last category representing comments containing no recognized sentiment words.
+
+Third, Latent Dirichlet Allocation (LDA) was employed to identify underlying discussion themes (Blei et al., 2003). Given the limited word co-occurrence information in short texts (Qiang et al., 2022), comments and their corresponding replies were aggregated into discussion threads. After filtering rare words and threads with fewer than three retained tokens, the final document-term matrix contained 149 threads and 294 unique terms. A three-topic model was selected based on interpretability and estimated using Gibbs sampling through the topicmodels package (Grün & Hornik, 2011). Finally, each thread was assigned its dominant topic based on the highest estimated topic probability, which was subsequently linked to comment-level sentiment to examine sentiment differences across discussion themes.
+
+```{r}
+# Tokenization and stop-word removal
+tokens <- comments_analysis |>
+  unnest_tokens(word, clean_text)
+
+# Player names
+player_names <- c(
+  "bin", "on", "knight", "ruler",
+  "chovy", "faker", "elk", "tarzan",
+  "kiin", "canyon", "duro",
+  "oner", "keria", "doran",
+  "gumayusi", "zeus", "xun",
+  "wei", "shadow","viper"
+)
+
+# Coach names
+coach_names <- c(
+  "kkoma", "tom", "mata",
+  "kim", "helper", "tabe"
+)
+
+# Teams and regions
+team_names <- c(
+  "blg", "geng", "gen", "t1",
+  "lck", "lpl", "lec", "lcs"
+)
+
+# Gaming terminology
+gaming_words <- c(
+  "gg", "goat", "diff", "win",
+  "mid", "top", "bot", "support",
+  "jungle", "adc", "mvp", "coach"
+)
+
+# Combine all protected words
+protected_words <- unique(c(
+  player_names,
+  coach_names,
+  team_names,
+  gaming_words
+))
+
+custom_stop_words <- stop_words |>
+  filter(!word %in% protected_words)
+
+tokens_clean <- tokens |>
+  anti_join(custom_stop_words, by = "word") |>
+  filter(!str_detect(word, "^[0-9]+$"))
+
+word_freq <- tokens_clean |>
+  count(word, sort = TRUE)
+
+print(head(word_freq, 30))
+```
+
+# 3. Results
+
+## 3.1 Exploratory Text Analysis
+
+Figure 1 presents the 20 most frequently used words in the collected comments. BLG was the most frequently mentioned team, appearing 101 times. References to LCK (53) and T1 (43) were also common. The frequent appearance of LCK and LPL suggests that discussions extended beyond the final match itself to broader regional competition. Individual players, such as Chovy, Knight, and Ruler, were also frequently mentioned.
+
+The bigram analysis (Figure 2) provides additional context for these discussions. Expressions such as "LCK teams" and "T1 fan" reflect regional competition and fan identity, while "congrats BLG" and the Chinese slang term "niu bi" reflect celebration and praise.
+
+The TF-IDF analysis (Figure 3) further reveals differences in vocabulary between comment types. Top-level comments were characterized by congratulatory expressions such as "congrats," "congratulations," and "gg," whereas replies contained more interpersonal and comparative vocabulary, such as "bro," "region," and "times."
+
+```{r, fig.show="asis", fig.cap="Most frequently used words in YouTube comments.", out.width="85%"}
+word_freq |>
+  slice_max(n, n = 20, with_ties = FALSE) |>
+  ggplot(aes(x = reorder(word, n), y = n)) +
+  geom_col(fill = "steelblue") +
+  coord_flip() +
+  labs(
+    title = "Top 20 Most Frequently Used Words",
+    x = NULL,
+    y = "Frequency"
+  ) +
+  theme_minimal()
+```
+
+```{r}
+# length check
+document_lengths <- tokens_clean |>
+  count(comment_id, name = "meaningful_words")
+
+document_lengths <- comments_analysis |>
+  select(comment_id) |>
+  left_join(document_lengths, by = "comment_id") |>
+  mutate(
+    meaningful_words = replace_na(meaningful_words, 0L)
+  )
+
+summary(document_lengths$meaningful_words)
+```
+
+```{r}
+# Generate bigrams
+bigrams <- comments_analysis |>
+  unnest_tokens(
+    bigram,
+    clean_text,
+    token = "ngrams",
+    n = 2
+  )
+
+head(bigrams)
+```
+
+```{r}
+# Remove stop words and numbers
+bigrams_clean <- bigrams |>
+  separate(
+    bigram,
+    into = c("word1", "word2"),
+    sep = " "
+  ) |>
+  filter(!is.na(word1), !is.na(word2)) |>
+  filter(!word1 %in% custom_stop_words$word) |>
+  filter(!word2 %in% custom_stop_words$word) |>
+  filter(!str_detect(word1, "^[0-9]+$")) |>
+  filter(!str_detect(word2, "^[0-9]+$")) |>
+  unite(bigram, word1, word2, sep = " ")
+```
+
+```{r}
+# Bigram frequency
+bigram_freq <- bigrams_clean |>
+  count(bigram, sort = TRUE)
+
+print(bigram_freq, n = 30)
+```
+
+```{r, fig.show="asis", fig.cap="Most frequently occurring bigrams.", out.width="85%"}
+bigram_freq |>
+  slice_max(n, n = 20, with_ties = FALSE) |>
+  ggplot(aes(x = reorder(bigram, n), y = n)) +
+  geom_col(fill = "steelblue") +
+  geom_text(aes(label = n), hjust = -0.2) +
+  coord_flip() +
+  scale_y_continuous(
+    expand = expansion(mult = c(0, 0.15))
+  ) +
+  labs(
+    title = "Top 20 Most Frequent Bigrams",
+    x = NULL,
+    y = "Frequency"
+  ) +
+  theme_minimal(base_family = "Chinese")
+```
+
+```{r}
+# Calculate TF-IDF
+word_by_type <- tokens_clean |>
+  count(comment_type, word, sort = TRUE)
+
+head(word_by_type, 20)
+
+tfidf_by_type <- word_by_type |>
+  bind_tf_idf(
+    term = word,
+    document = comment_type,
+    n = n
+  ) |>
+  arrange(desc(tf_idf))
+
+head(tfidf_by_type, 20)
+```
+
+```{r, fig.show="asis", fig.cap="Distinctive vocabulary by comment type based on TF-IDF.", out.width="85%"}
+# Calculate TF-IDF by comment type
+tfidf_words <- tokens_clean |>
+  count(comment_type, word, sort = TRUE) |>
+  bind_tf_idf(word, comment_type, n)
+
+# Select the top 15 words for each comment type
+tfidf_top <- tfidf_words |>
+  group_by(comment_type) |>
+  slice_max(tf_idf, n = 15, with_ties = FALSE) |>
+  ungroup()
+
+tfidf_top
+tfidf_top |>
+  mutate(
+    word = reorder_within(
+      word, tf_idf, comment_type
+    )
+  ) |>
+  ggplot(aes(
+    x = word,
+    y = tf_idf,
+    fill = comment_type
+  )) +
+  geom_col(show.legend = FALSE) +
+  facet_wrap(
+    ~comment_type,
+    scales = "free_y"
+  ) +
+  coord_flip() +
+  scale_x_reordered() +
+  labs(
+    title = "Distinctive Words by Comment Type",
+    subtitle = "TF-IDF analysis",
+    x = NULL,
+    y = "TF-IDF"
+  ) +
+  theme_minimal(base_family = "Chinese")
+```
+
+## 3.2 Sentiment Analysis
+
+Among the 450 comments, 154 (34.2%) were classified as positive, 60 (13.3%) as negative, and 22 (4.9%) as balanced. The remaining 214 comments (47.6%) contained no recognized sentiment words. A manual examination of unclassified comments revealed that many were written in languages other than English or expressed sentiment through symbols and emojis that were not recognized by the Bing sentiment dictionary. Among the 236 classified comments, positive sentiment was considerably more prevalent than negative sentiment, accounting for 65.3% and 25.4%, respectively.
+
+Despite the differences in vocabulary identified through TF-IDF, the sentiment distributions of top-level comments and replies were relatively similar (Figure 4). Positive comments accounted for 34.1% of top-level comments and 34.4% of replies, while negative comments accounted for 14.1% and 12.2%, respectively. Dictionary coverage was also similar across the two groups.
+
+An additional analysis of audience engagement showed that positive comments received the highest average number of likes among both top-level comments and replies, at 29.80 and 8.34 likes, respectively.
+
+```{r}
+bing_lexicon <- get_sentiments("bing")
+head(bing_lexicon)
+```
+
+```{r}
+#customized sentiment dictionary
+bing_lexicon |>
+  filter(word %in% c(player_names, coach_names))
+bing_custom <- bing_lexicon |>
+  filter(!word %in% c(player_names, coach_names))
+
+sentiment_words <- tokens |>
+  inner_join(bing_custom, by = "word")
+
+head(sentiment_words, 20)
+```
+
+```{r}
+sentiment_freq <- sentiment_words |>
+  count(word, sentiment, sort = TRUE)
+
+print(sentiment_freq, n = 40)
+```
+
+```{r}
+sentiment_freq |>
+  group_by(sentiment) |>
+  slice_max(n, n = 15, with_ties = FALSE) |>
+  ungroup() |>
+  mutate(
+    word = reorder_within(word, n, sentiment)
+  ) |>
+  ggplot(aes(
+    x = word,
+    y = n,
+    fill = sentiment
+  )) +
+  geom_col(show.legend = FALSE) +
+  facet_wrap(~sentiment, scales = "free_y") +
+  coord_flip() +
+  scale_x_reordered() +
+  scale_fill_manual(
+    values = c(
+      "positive" = "steelblue",
+      "negative" = "tomato"
+    )
+  ) +
+  labs(
+    title = "Most Frequent Sentiment Words",
+    x = NULL,
+    y = "Frequency"
+  ) +
+  theme_minimal(base_family = "Chinese")
+```
+
+```{r}
+# Calculate positive and negative word counts
+comment_sentiment <- sentiment_words |>
+  group_by(comment_id) |>
+  summarise(
+    positive = sum(sentiment == "positive"),
+    negative = sum(sentiment == "negative"),
+    .groups = "drop"
+  )
+
+head(comment_sentiment, 20)
+```
+
+```{r}
+# Merge sentiment scores with the original comments
+comment_sentiment <- comments_analysis |>
+  left_join(
+    comment_sentiment,
+    by = "comment_id"
+  ) |>
+  mutate(
+    positive = replace_na(positive, 0L),
+    negative = replace_na(negative, 0L),
+    matched_words = positive + negative,
+    sentiment_score = positive - negative,
+    sentiment_label = case_when(
+      matched_words == 0 ~ "Unclassified",
+      sentiment_score > 0 ~ "Positive",
+      sentiment_score < 0 ~ "Negative",
+      TRUE ~ "Balanced"
+    )
+  )
+
+head(comment_sentiment, 10)
+```
+
+```{r}
+comment_sentiment |>
+  summarise(
+    total_comments = n(),
+    classified = sum(matched_words > 0),
+    unclassified = sum(matched_words == 0),
+    coverage = mean(matched_words > 0) * 100
+  )
+```
+
+```{r}
+# fix duplicate
+comment_sentiment <- comment_sentiment |>
+  select(-ends_with(".y")) |>
+  rename_with(
+    ~ str_remove(.x, "\\.x$"),
+    ends_with(".x")
+  )
+
+names(comment_sentiment)
+dim(comment_sentiment)
+n_distinct(comment_sentiment$comment_id)
+```
+
+```{r}
+sentiment_distribution <- comment_sentiment |>
+  count(sentiment_label) |>
+  mutate(
+    percentage = n / sum(n) * 100
+  )
+
+sentiment_distribution
+```
+
+```{r}
+sentiment_colors <- c(
+  "Positive" = "steelblue",
+  "Negative" = "tomato",
+  "Balanced" = "goldenrod",
+  "Unclassified" = "grey70"
+)
+
+sentiment_distribution |>
+  ggplot(aes(
+    x = reorder(sentiment_label, percentage),
+    y = percentage,
+    fill = sentiment_label
+  )) +
+  geom_col(show.legend = FALSE) +
+  geom_text(
+    aes(label = paste0(round(percentage, 1), "%")),
+    hjust = -0.2
+  ) +
+  coord_flip() +
+  scale_fill_manual(values = sentiment_colors) +
+  scale_y_continuous(
+    expand = expansion(mult = c(0, 0.2))
+  ) +
+  labs(
+    title = "Overall Sentiment Distribution",
+    subtitle = "All 450 comments",
+    x = NULL,
+    y = "Percentage of Comments"
+  ) +
+  theme_minimal()
+```
+
+```{r}
+sentiment_by_type <- comment_sentiment |>
+  count(comment_type, sentiment_label) |>
+  group_by(comment_type) |>
+  mutate(
+    percentage = n / sum(n) * 100
+  ) |>
+  ungroup()
+
+sentiment_by_type
+```
+
+```{r, fig.show="asis", fig.cap="Sentiment distribution by comment type (N = 450).", out.width="85%"}
+sentiment_by_type |>
+  ggplot(aes(
+    x = comment_type,
+    y = percentage,
+    fill = sentiment_label
+  )) +
+  geom_col(width = 0.6) +
+  geom_text(
+    aes(label = paste0(round(percentage, 1), "%")),
+    position = position_stack(vjust = 0.5),
+    size = 3.5
+  ) +
+  scale_fill_manual(values = sentiment_colors) +
+  scale_x_discrete(
+    labels = c(
+      "top_level" = "Top-level Comments",
+      "reply" = "Replies"
+    )
+  ) +
+  labs(
+    title = "Sentiment Distribution by Comment Type",
+    x = NULL,
+    y = "Percentage of Comments",
+    fill = "Sentiment"
+  ) +
+  theme_minimal()
+```
+
+```{r}
+# examine sentiment and audience engagement
+sentiment_engagement <- comment_sentiment |>
+  group_by(comment_type, sentiment_label) |>
+  summarise(
+    n = n(),
+    mean_likes = mean(likes, na.rm = TRUE),
+    median_likes = median(likes, na.rm = TRUE),
+    sd_likes = sd(likes, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+sentiment_engagement
+```
+
+```{r}
+comment_sentiment |>
+  ggplot(aes(
+    x = sentiment_label,
+    y = log1p(likes),
+    fill = sentiment_label
+  )) +
+  geom_boxplot(
+    show.legend = FALSE,
+    alpha = 0.7
+  ) +
+  facet_wrap(~comment_type) +
+  scale_fill_manual(values = sentiment_colors) +
+  labs(
+    title = "Audience Engagement by Comment Sentiment",
+    x = "Sentiment",
+    y = "Log(Likes + 1)"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(
+      angle = 45,
+      hjust = 1
+    )
+  )
+```
+
+## 3.3 Topic Modeling
+
+The three-topic LDA model identified three interpretable discussion themes (Figure 5). The first topic, labeled Regional Rivalry, included terms such as "BLG," "LCK," "T1," and "LPL." The second topic, labeled Finals Experience, captured general reactions to the finals and team performance. The third topic, labeled Player Performance, focused on individual players and their competitive achievements, as indicated by terms such as "Chovy," "Knight," "Ruler," and "MVP."
+
+Regional Rivalry was the dominant topic in 41.6% of the modeled threads, followed by Player Performance (30.9%) and Finals Experience (27.5%). However, the average estimated topic probabilities were approximately equal across the three topics.
+
+```{r}
+# LDA topic modeling
+thread_lengths <- tokens_clean |>
+  count(thread_id, name = "meaningful_words")
+
+# Keep threads with at least 3 retained tokens
+eligible_threads <- thread_lengths |>
+  filter(
+    meaningful_words >= 3,
+    !is.na(thread_id)
+  )
+
+lda_tokens <- tokens_clean |>
+  semi_join(
+    eligible_threads,
+    by = "thread_id"
+  )
+
+n_distinct(lda_tokens$thread_id)
+n_distinct(lda_tokens$word)
+nrow(lda_tokens)
+```
+
+```{r}
+term_document_freq <- lda_tokens |>
+  distinct(thread_id, word) |>
+  count(word, name = "document_frequency")
+
+lda_tokens <- tokens_clean |>
+  semi_join(eligible_threads, by = "thread_id") |>
+  semi_join(
+    term_document_freq |>
+      filter(
+        document_frequency >= 2 |
+          word %in% c(player_names, coach_names)
+      ),
+    by = "word"
+  )
+```
+
+```{r}
+lda_thread_lengths <- lda_tokens |>
+  count(thread_id, name = "retained_tokens")
+
+summary(lda_thread_lengths$retained_tokens)
+
+lda_tokens <- lda_tokens |>
+  semi_join(
+    lda_thread_lengths |>
+      filter(retained_tokens >= 3),
+    by = "thread_id"
+  )
+```
+
+```{r}
+lda_dtm <- lda_tokens |>
+  count(thread_id, word) |>
+  cast_dtm(
+    document = thread_id,
+    term = word,
+    value = n
+  )
+
+lda_dtm
+```
+
+```{r, fig.show="asis", fig.cap="Words with the highest estimated probabilities within each LDA topic.", out.width="85%"}
+set.seed(123)
+
+lda_model <- LDA(
+  lda_dtm,
+  k = 3,
+  method = "Gibbs",
+  control = list(
+    seed = 123,
+    burnin = 500,
+    iter = 2000,
+    thin = 100
+  )
+)
+
+lda_model
+
+lda_beta <- tidy(
+  lda_model,
+  matrix = "beta"
+)
+
+head(lda_beta)
+lda_top_words <- lda_beta |>
+  group_by(topic) |>
+  slice_max(
+    beta,
+    n = 12,
+    with_ties = FALSE
+  ) |>
+  ungroup() |>
+  arrange(topic, desc(beta))
+
+print(lda_top_words, n = 48)
+
+lda_top_words |>
+  mutate(
+    term = reorder_within(term, beta, topic)
+  ) |>
+  ggplot(aes(
+    x = term,
+    y = beta,
+    fill = factor(topic)
+  )) +
+  geom_col(show.legend = FALSE) +
+  facet_wrap(
+    ~topic,
+    scales = "free_y",
+    ncol = 2
+  ) +
+  coord_flip() +
+  scale_x_reordered() +
+  labs(
+    title = "Top Words by LDA Topic",
+    subtitle = "Three-topic model",
+    x = NULL,
+    y = "Beta"
+  ) +
+  theme_minimal(base_family = "Chinese")
+```
+
+```{r}
+# Extract document-topic probabilities
+lda_gamma <- tidy(lda_model, matrix = "gamma") |>
+  rename(thread_id = document) |>
+  mutate(
+    topic_label = case_when(
+      topic == 1 ~ "Regional Rivalry",
+      topic == 2 ~ "Finals Experience",
+      topic == 3 ~ "Player Performance"
+    )
+  )
+
+head(lda_gamma)
+```
+
+```{r}
+# Average topic proportions across threads
+topic_prevalence <- lda_gamma |>
+  group_by(topic_label) |>
+  summarise(
+    proportion = mean(gamma),
+    .groups = "drop"
+  ) |>
+  arrange(desc(proportion))
+
+topic_prevalence
+```
+
+```{r}
+topic_prevalence |>
+  ggplot(aes(
+    x = reorder(topic_label, proportion),
+    y = proportion,
+    fill = topic_label
+  )) +
+  geom_col(show.legend = FALSE) +
+  geom_text(
+    aes(label = scales::percent(
+      proportion, accuracy = 0.1
+    )),
+    hjust = -0.2
+  ) +
+  coord_flip() +
+  scale_y_continuous(
+    labels = scales::percent,
+    expand = expansion(mult = c(0, 0.2))
+  ) +
+  labs(
+    title = "Overall Topic Prevalence",
+    x = NULL,
+    y = "Average Topic Proportion"
+  ) +
+  theme_minimal()
+```
+
+```{r}
+dominant_topics <- lda_gamma |>
+  group_by(thread_id) |>
+  slice_max(
+    gamma,
+    n = 1,
+    with_ties = FALSE
+  ) |>
+  ungroup()
+
+dominant_topics |>
+  count(topic_label) |>
+  mutate(percentage = n / sum(n) * 100)
+```
+
+```{r}
+# quality check
+representative_threads <- dominant_topics |>
+  group_by(topic_label) |>
+  slice_max(
+    gamma,
+    n = 5,
+    with_ties = FALSE
+  ) |>
+  ungroup()
+
+thread_text <- comments_analysis |>
+  group_by(thread_id) |>
+  summarise(
+    text = paste(comment, collapse = " | "),
+    .groups = "drop"
+  )
+
+representative_comments <- representative_threads |>
+  left_join(thread_text, by = "thread_id") |>
+  select(topic_label, gamma, text) |>
+  arrange(topic_label, desc(gamma))
+
+print(representative_comments, n = 15, width = Inf)
+```
+
+```{r}
+topic_sentiment <- comment_sentiment |>
+  inner_join(
+    dominant_topics |>
+      select(thread_id, topic_label),
+    by = "thread_id"
+  )
+
+dim(topic_sentiment)
+```
+
+```{r}
+topic_sentiment |>
+  group_by(topic_label) |>
+  summarise(
+    total_comments = n(),
+    classified = sum(matched_words > 0),
+    coverage = mean(matched_words > 0) * 100,
+    mean_sentiment = mean(
+      sentiment_score[matched_words > 0],
+      na.rm = TRUE
+    ),
+    .groups = "drop"
+  )
+```
+
+```{r}
+topic_sentiment_summary <- topic_sentiment |>
+  filter(matched_words > 0) |>
+  count(topic_label, sentiment_label) |>
+  group_by(topic_label) |>
+  mutate(proportion = n / sum(n)) |>
+  ungroup()
+
+topic_sentiment_summary
+```
+
+## 3.4 Sentiment by Topic
+
+Combining the sentiment analysis and topic modeling results revealed more apparent differences across discussion themes than across comment types. Figure 6 presents the sentiment distribution of 198 classified comments belonging to threads included in the LDA model.
+
+Regional Rivalry had the highest proportion of positive comments (76.5%), followed by Finals Experience (61.7%) and Player Performance (53.0%). In contrast, Player Performance had the highest proportion of negative comments (33.3%), followed by Finals Experience (25.5%) and Regional Rivalry (16.5%). Although positive sentiment remained the most prevalent category across all three topics, discussions associated with individual player performance contained a relatively higher proportion of negative evaluations.
+
+```{r, fig.show="asis", fig.cap="Sentiment distribution by dominant thread topic (N = 198 classified comments).", out.width="85%"}
+topic_sentiment_summary |>
+  ggplot(aes(
+    x = topic_label,
+    y = proportion,
+    fill = sentiment_label
+  )) +
+  geom_col(position = "stack") +
+  coord_flip() +
+  scale_y_continuous(labels = scales::percent) +
+  labs(
+    title = "Sentiment Distribution by Topic",
+    x = NULL,
+    y = "Proportion of Classified Comments",
+    fill = "Sentiment"
+  ) +
+  scale_fill_manual(values = sentiment_colors) +
+  theme_minimal()
+```
+
+```{r}
+# Final verification
+tibble(
+  total_comments = nrow(comments_analysis),
+  unique_comments = n_distinct(
+    comments_analysis$comment_id
+  ),
+  sentiment_classified = sum(
+    comment_sentiment$matched_words > 0
+  ),
+  lda_threads = nrow(lda_dtm),
+  lda_terms = ncol(lda_dtm),
+  combined_comments = nrow(topic_sentiment),
+  combined_classified = sum(
+    topic_sentiment$matched_words > 0
+  )
+)
+```
+
+# 4. Discussion and Conclusion
+
+This study explored what viewers discuss and how they express their opinions following the 2026 League of Legends World Championship Final. The results highlight the importance of regional rivalry, team achievements, and individual player performance in online esports discussions. These findings are consistent with previous research emphasizing the role of fan identity and team identification in esports engagement (Barney & Pennington, 2023; Shi & Ren, 2023).
+
+Interestingly, although top-level comments and replies differed in their vocabulary, their overall sentiment distributions were relatively similar. Instead, sentiment appeared to vary more across discussion themes. Discussions associated with regional rivalry were more celebratory, potentially reflecting collective pride in regional achievements, whereas discussions of individual player performance were relatively more critical.
+
+Several limitations should be acknowledged. First, the data were collected from a single YouTube video, and commenters may differ systematically from viewers who chose not to comment, limiting the generalizability of the findings. Second, the Bing sentiment dictionary recognized sentiment words in only 52.4% of the comments. Non-English expressions, emojis, gaming slang, sarcasm, and negation present additional challenges to accurate sentiment classification. Third, despite aggregating comments into discussion threads, the relatively small sample and limited document lengths resulted in weak topic separation. Assigning each thread a dominant topic may therefore oversimplify discussions involving multiple themes.
+
+Overall, this study demonstrates how sentiment analysis and topic modeling can complement each other in exploring online fan behavior. Future research could expand the analysis to multiple esports events and social media platforms while incorporating multilingual and gaming-specific sentiment classification methods. This would provide a more comprehensive understanding of how fans express collective identities and evaluate competitive performance in online esports communities.
+
+# References
+
+Barney, J., & Pennington, N. (2023). An exploration of esports fan identity, engagement practices, and motives. *Telematics and Informatics Reports, 11*, 100081. <https://doi.org/10.1016/j.teler.2023.100081>
+
+Blei, D. M., Ng, A. Y., & Jordan, M. I. (2003). Latent Dirichlet allocation. *Journal of Machine Learning Research, 3*, 993–1022. <https://www.jmlr.org/papers/v3/blei03a.html>
+
+Grün, B., & Hornik, K. (2011). topicmodels: An R package for fitting topic models. *Journal of Statistical Software, 40*(13), 1–30. <https://doi.org/10.18637/jss.v040.i13>
+
+Hamari, J., & Sjöblom, M. (2017). What is eSports and why do people watch it? *Internet Research, 27*(2), 211–232. <https://doi.org/10.1108/IntR-04-2016-0085>
+
+Hu, M., & Liu, B. (2004). Mining and summarizing customer reviews. In *Proceedings of the tenth ACM SIGKDD international conference on knowledge discovery and data mining* (pp. 168–177). Association for Computing Machinery. <https://doi.org/10.1145/1014052.1014073>
+
+Qiang, J., Qian, Z., Li, Y., Yuan, Y., & Wu, X. (2022). Short text topic modeling techniques, applications, and performance: A survey. *IEEE Transactions on Knowledge and Data Engineering, 34*(3), 1427–1445. <https://doi.org/10.1109/TKDE.2020.2992485>
+
+Shi, M., & Ren, R. (2023). Do Chinese viewers watch e-sports games for a different reason? Motivations, attitude, and team identification in predicting e-sports online spectatorship. *Frontiers in Psychology, 14*, 1234305. <https://doi.org/10.3389/fpsyg.2023.1234305>
+
+Silge, J., & Robinson, D. (2017). *Text mining with R: A tidy approach*. O'Reilly Media. <https://www.tidytextmining.com/>
